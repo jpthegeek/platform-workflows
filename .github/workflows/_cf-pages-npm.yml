@@ -1,0 +1,107 @@
+# Reusable: Deploy to Cloudflare Pages (npm)
+# Usage: uses: jpthegeek/platform-workflows/.github/workflows/_cf-pages-npm.yml@main
+name: _cf-pages-npm
+
+on:
+  workflow_call:
+    inputs:
+      project-name:
+        description: Cloudflare Pages project name
+        required: true
+        type: string
+      dist-dir:
+        description: Build output directory (e.g. dist)
+        required: true
+        type: string
+      node-version:
+        description: Node.js version
+        required: false
+        type: string
+        default: '22'
+      branch:
+        description: Cloudflare Pages branch
+        required: false
+        type: string
+        default: main
+      verify-url:
+        description: URL to verify after deploy (optional)
+        required: false
+        type: string
+        default: ''
+      legacy-peer-deps:
+        description: Use --legacy-peer-deps with npm ci
+        required: false
+        type: boolean
+        default: false
+      build-command:
+        description: npm build script name
+        required: false
+        type: string
+        default: build
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: true
+      CLOUDFLARE_ACCOUNT_ID:
+        required: true
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.project-name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: cf-pages-${{ inputs.project-name }}
+      cancel-in-progress: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          if [ "${{ inputs.legacy-peer-deps }}" = "true" ]; then
+            npm ci --legacy-peer-deps
+          else
+            npm ci
+          fi
+
+      - name: Build
+        run: npm run ${{ inputs.build-command }}
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Verify build output
+        run: |
+          if [ ! -f "${{ inputs.dist-dir }}/index.html" ]; then
+            echo "❌ index.html not found in ${{ inputs.dist-dir }}"
+            exit 1
+          fi
+          COUNT=$(find "${{ inputs.dist-dir }}" -type f | wc -l)
+          echo "✅ Build output: $COUNT files in ${{ inputs.dist-dir }}"
+
+      - name: Deploy to Cloudflare Pages
+        run: |
+          npx wrangler@latest pages deploy "${{ inputs.dist-dir }}" \
+            --project-name "${{ inputs.project-name }}" \
+            --branch "${{ inputs.branch }}"
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Verify deployment
+        if: inputs.verify-url != ''
+        run: |
+          sleep 5
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" --max-time 15 \
+            "${{ inputs.verify-url }}" 2>/dev/null || echo "000")
+          if [[ "$STATUS" =~ ^2 ]]; then
+            echo "✅ Deployment verified: HTTP $STATUS"
+          else
+            echo "⚠️  Verification returned HTTP $STATUS (may still be propagating)"
+          fi

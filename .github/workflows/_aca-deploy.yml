@@ -1,0 +1,146 @@
+# Reusable: Build Docker image and deploy to Azure Container Apps
+# Usage: uses: jpthegeek/platform-workflows/.github/workflows/_aca-deploy.yml@main
+name: _aca-deploy
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: Primary Container App name (East US 2)
+        required: true
+        type: string
+      resource-group:
+        description: Primary Resource Group
+        required: true
+        type: string
+      image-name:
+        description: Image name (without registry prefix, e.g. collective-service)
+        required: true
+        type: string
+      dockerfile:
+        description: Path to Dockerfile
+        required: false
+        type: string
+        default: Dockerfile
+      context:
+        description: Docker build context path
+        required: false
+        type: string
+        default: .
+      registry:
+        description: Container registry hostname
+        required: false
+        type: string
+        default: theonestackacr.azurecr.io
+      build-env:
+        description: Build environment (passed as BUILD_ENV build arg)
+        required: false
+        type: string
+        default: production
+      health-url:
+        description: Health check URL after deploy
+        required: false
+        type: string
+        default: ''
+      west-app-name:
+        description: West US 2 HA replica Container App name (optional)
+        required: false
+        type: string
+        default: ''
+      west-resource-group:
+        description: West US 2 Resource Group (defaults to primary RG)
+        required: false
+        type: string
+        default: ''
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        required: true
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.app-name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: aca-${{ inputs.app-name }}
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: ACR login
+        run: az acr login --name ${{ inputs.registry }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          push: true
+          tags: |
+            ${{ inputs.registry }}/${{ inputs.image-name }}:${{ github.sha }}
+            ${{ inputs.registry }}/${{ inputs.image-name }}:latest
+          # GitHub Actions cache: first build pulls full layers, subsequent builds
+          # only rebuild changed layers — typically cuts build time 60-80%
+          cache-from: type=gha,scope=${{ inputs.image-name }}
+          cache-to: type=gha,scope=${{ inputs.image-name }},mode=max
+          build-args: |
+            BUILD_SHA=${{ github.sha }}
+            BUILD_VERSION=${{ github.sha }}
+            BUILD_ENV=${{ inputs.build-env }}
+
+      - name: Deploy to Container App (primary)
+        run: |
+          IMAGE="${{ inputs.registry }}/${{ inputs.image-name }}:${{ github.sha }}"
+          echo "🚀 Deploying $IMAGE → ${{ inputs.app-name }}"
+          az containerapp update \
+            --name "${{ inputs.app-name }}" \
+            --resource-group "${{ inputs.resource-group }}" \
+            --image "$IMAGE" \
+            --output none
+
+      - name: Deploy to Container App (West HA replica)
+        if: inputs.west-app-name != ''
+        run: |
+          IMAGE="${{ inputs.registry }}/${{ inputs.image-name }}:${{ github.sha }}"
+          WEST_RG="${{ inputs.west-resource-group || inputs.resource-group }}"
+          echo "🚀 Deploying $IMAGE → ${{ inputs.west-app-name }} (West HA)"
+          az containerapp update \
+            --name "${{ inputs.west-app-name }}" \
+            --resource-group "$WEST_RG" \
+            --image "$IMAGE" \
+            --output none
+
+      - name: Health check
+        if: inputs.health-url != ''
+        run: |
+          echo "🔍 Polling: ${{ inputs.health-url }}"
+          for i in $(seq 1 18); do
+            STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+              --max-time 10 "${{ inputs.health-url }}" 2>/dev/null || echo "000")
+            if [[ "$STATUS" =~ ^2 ]]; then
+              echo "✅ Healthy on attempt $i (HTTP $STATUS)"
+              exit 0
+            fi
+            echo "⏳ Attempt $i/18: HTTP $STATUS — retrying in 10s"
+            sleep 10
+          done
+          echo "❌ Health check failed after 3 minutes"
+          exit 1

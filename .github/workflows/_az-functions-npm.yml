@@ -1,0 +1,233 @@
+# Reusable: Deploy Azure Functions (npm)
+# Usage: uses: jpthegeek/platform-workflows/.github/workflows/_az-functions-npm.yml@main
+name: _az-functions-npm
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: Azure Function App name
+        required: true
+        type: string
+      resource-group:
+        description: Azure Resource Group
+        required: true
+        type: string
+      source-dir:
+        description: Directory containing the function app source (default is repo root)
+        required: false
+        type: string
+        default: '.'
+      build-command:
+        description: npm build script name
+        required: false
+        type: string
+        default: build
+      node-version:
+        description: Node.js version
+        required: false
+        type: string
+        default: '22'
+      health-url:
+        description: Full health check URL
+        required: false
+        type: string
+        default: ''
+      health-path:
+        description: Health check path (used with auto-derived hostname)
+        required: false
+        type: string
+        default: '/api/health'
+      run-audit:
+        description: Run npm audit before build
+        required: false
+        type: boolean
+        default: false
+      run-lint:
+        description: Run npm lint before build
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        required: true
+      APPLICATIONINSIGHTS_CONNECTION_STRING:
+        required: false
+
+jobs:
+  build:
+    name: Build ${{ inputs.app-name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      artifact-name: ${{ steps.pkg.outputs.artifact-name }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.source-dir }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ inputs.source-dir }}
+        run: npm ci
+
+      - name: Audit
+        if: inputs.run-audit
+        working-directory: ${{ inputs.source-dir }}
+        run: npm audit --audit-level=high
+
+      - name: Lint
+        if: inputs.run-lint
+        working-directory: ${{ inputs.source-dir }}
+        run: npm run lint
+
+      - name: Build
+        working-directory: ${{ inputs.source-dir }}
+        run: npm run ${{ inputs.build-command }}
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Package for deployment
+        id: pkg
+        working-directory: ${{ inputs.source-dir }}
+        run: |
+          set -euo pipefail
+
+          ZIP_DIR="/tmp/func-zip"
+          ARTIFACT="func-${{ inputs.app-name }}-$(echo ${{ github.sha }} | cut -c1-8)"
+
+          mkdir -p "$ZIP_DIR"
+
+          # Copy built output
+          rsync -a \
+            --include="*.js" --exclude="*.d.ts" --exclude="*.map" --exclude="*.ts" \
+            dist/ "$ZIP_DIR/"
+
+          # host.json at zip root
+          cp host.json "$ZIP_DIR/host.json"
+
+          # Set entry point
+          node -e "
+            const fs = require('fs');
+            const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            p.main = 'src/index.js';
+            delete p.devDependencies;
+            fs.writeFileSync('$ZIP_DIR/package.json', JSON.stringify(p, null, 2));
+          "
+
+          # Install prod deps into zip dir
+          cd "$ZIP_DIR" && npm install --omit=dev --ignore-scripts
+
+          # Zip
+          zip -r "/tmp/${ARTIFACT}.zip" . -x "*.map" -x "*.d.ts"
+
+          SIZE=$(du -sh "/tmp/${ARTIFACT}.zip" | cut -f1)
+          echo "✅ Package ready: ${ARTIFACT}.zip ($SIZE)"
+          echo "artifact-name=$ARTIFACT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.artifact-name }}
+          path: /tmp/${{ steps.pkg.outputs.artifact-name }}.zip
+          retention-days: 1
+
+  deploy:
+    name: Deploy ${{ inputs.app-name }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: az-func-${{ inputs.app-name }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: /tmp/artifact
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Configure app settings
+        run: |
+          SETTINGS=(
+            FUNCTIONS_WORKER_RUNTIME=node
+            "WEBSITE_NODE_DEFAULT_VERSION=~${{ inputs.node-version }}"
+            AzureWebJobsFeatureFlags=EnableWorkerIndexing
+            FUNCTIONS_NODE_BLOCK_ON_ENTRY_POINT_ERROR=true
+            WEBSITE_RUN_FROM_PACKAGE=1
+          )
+          if [ -n "${INSIGHTS:-}" ]; then
+            SETTINGS+=("APPLICATIONINSIGHTS_CONNECTION_STRING=${INSIGHTS}")
+          fi
+          az functionapp config appsettings set \
+            --name "${{ inputs.app-name }}" \
+            --resource-group "${{ inputs.resource-group }}" \
+            --settings "${SETTINGS[@]}" \
+            --output none
+        env:
+          INSIGHTS: ${{ secrets.APPLICATIONINSIGHTS_CONNECTION_STRING }}
+
+      - name: Deploy zip package
+        run: |
+          ZIP_PATH=$(find /tmp/artifact -name "*.zip" | head -1)
+          echo "🚀 Deploying: $ZIP_PATH → ${{ inputs.app-name }}"
+          az functionapp deploy \
+            --name "${{ inputs.app-name }}" \
+            --resource-group "${{ inputs.resource-group }}" \
+            --type zip \
+            --clean true \
+            --src-path "$ZIP_PATH"
+
+      - name: Health check
+        run: |
+          HEALTH_URL="${{ inputs.health-url }}"
+          if [ -z "$HEALTH_URL" ]; then
+            HOSTNAME=$(az functionapp show \
+              --name "${{ inputs.app-name }}" \
+              --resource-group "${{ inputs.resource-group }}" \
+              --query "defaultHostName" -o tsv)
+            HEALTH_URL="https://${HOSTNAME}${{ inputs.health-path }}"
+          fi
+
+          echo "🔍 Polling: $HEALTH_URL"
+          for i in $(seq 1 18); do
+            STATUS=$(curl -sf -o /dev/null -w "%{http_code}" --max-time 10 "$HEALTH_URL" 2>/dev/null || echo "000")
+            if [[ "$STATUS" =~ ^2 ]]; then
+              echo "✅ Healthy on attempt $i (HTTP $STATUS)"
+              exit 0
+            fi
+            echo "⏳ Attempt $i/18: HTTP $STATUS — retrying in 10s"
+            sleep 10
+          done
+          echo "❌ Health check failed after 3 minutes"
+          exit 1
+
+      - name: Report
+        if: always()
+        run: |
+          COUNT=$(az functionapp function list \
+            --name "${{ inputs.app-name }}" \
+            --resource-group "${{ inputs.resource-group }}" \
+            --query "length(@)" -o tsv 2>/dev/null || echo "unknown")
+          echo "📊 Functions registered: $COUNT"
